@@ -46,7 +46,6 @@ async function loadPlugin() {
 const sdk = await loadPkg('@deepseek-ai/dsh-tools')
 const cordis = await loadPkg('@deepseek-ai/cordis')
 const sessionPkg = await loadPkg('@deepseek-ai/dsh-session')
-const llmPkg = await loadPkg('@deepseek-ai/dsh-llm')
 const defineTool = sdk?.defineTool ?? null
 const plugin = await loadPlugin()
 const TEXT_OUTPUT = {
@@ -121,7 +120,7 @@ test('带 presentationMeta 的 output（hhxg_realtime 桌面卡投影）也通�
 })
 
 test('真实顶层 ToolRuntime.execute + Session 持久恢复：hhxg_realtime 业务文本 / 预检 / 缺 Token / -0.0 / auction / market.include 均不触发 INVALID_TOOL_OUTPUT，真故障仍为 isError', {
-  skip: (SKIP_PLUGIN || !sdk?.ToolRuntime || !cordis?.Context || !sessionPkg?.Session || !llmPkg?.createToolResultMessage) && (process.env.CI ? false : '本机缺少完整 dsh 运行时依赖'),
+  skip: (SKIP_PLUGIN || !sdk?.ToolRuntime || !cordis?.Context || !sessionPkg?.Session) && (process.env.CI ? false : '本机缺少完整 dsh 运行时依赖'),
 }, async () => {
   const makeRuntime = (mcpToken) => {
     const ctx = new cordis.Context()
@@ -238,8 +237,14 @@ test('真实顶层 ToolRuntime.execute + Session 持久恢复：hhxg_realtime �
     assert.match(rFail.content[0].text, /internal boom/)
 
     // 7. Session 持久化 + 恢复验证：meta: null 经真实 Session.append 与 fromRestore 无损往返
+    // 手写规范 ToolResultMessage（不依赖 Node 19+ 的全局 crypto.randomUUID，确保 Node 18 CI 同样通过）
     const session = sessionPkg.Session.create('rt-meta-null-test')
-    const msg = llmPkg.createToolResultMessage({ callId: 'c3', content: rSync.content, isError: false })
+    const msg = {
+      id: 'msg-rt-meta-null-1',
+      role: 'user',
+      source: { kind: 'tool', callId: 'c3' },
+      content: [{ type: 'tool-result', toolCallId: 'c3', content: rSync.content, isError: false }],
+    }
     session.append(
       'tool/result',
       { turn: 1, step: 1, message: msg, meta: rSync.meta },
