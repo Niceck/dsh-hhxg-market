@@ -18,15 +18,13 @@ import path from 'node:path'
 import { TOOLS, tokenRequiredMessage } from '../lib/tools.js'
 import { VALID_ARGS } from './tools.test.js'
 
-async function loadSdk() {
+async function loadPkg(pkgName) {
   try {
-    // 优先常规解析（npm 安装了 peer/dev 依赖时）
-    return await import('@deepseek-ai/dsh-tools')
+    return await import(pkgName)
   } catch {
-    // 回落到本机 dsh profile 的 SDK
     try {
       const req = createRequire(import.meta.url)
-      const resolved = req.resolve('@deepseek-ai/dsh-tools', {
+      const resolved = req.resolve(pkgName, {
         paths: [path.join(os.homedir(), '.dsh/profiles/node_modules')],
       })
       return await import(pathToFileURL(resolved).href)
@@ -45,7 +43,10 @@ async function loadPlugin() {
   }
 }
 
-const sdk = await loadSdk()
+const sdk = await loadPkg('@deepseek-ai/dsh-tools')
+const cordis = await loadPkg('@deepseek-ai/cordis')
+const sessionPkg = await loadPkg('@deepseek-ai/dsh-session')
+const llmPkg = await loadPkg('@deepseek-ai/dsh-llm')
 const defineTool = sdk?.defineTool ?? null
 const plugin = await loadPlugin()
 const TEXT_OUTPUT = {
@@ -114,9 +115,147 @@ test('带 presentationMeta 的 output（hhxg_realtime 桌面卡投影）也通�
     name: rt.name,
     description: rt.description,
     parameters: rt.parameters,
-    output: { ...TEXT_OUTPUT, presentationMeta: () => undefined },
+    output: { ...TEXT_OUTPUT, presentationMeta: () => null },
     async execute() { return '' },
   }))
+})
+
+test('真实顶层 ToolRuntime.execute + Session 持久恢复：hhxg_realtime 业务文本 / 预检 / 缺 Token / -0.0 / auction / market.include 均不触发 INVALID_TOOL_OUTPUT，真故障仍为 isError', {
+  skip: (SKIP_PLUGIN || !sdk?.ToolRuntime || !cordis?.Context || !sessionPkg?.Session || !llmPkg?.createToolResultMessage) && (process.env.CI ? false : '本机缺少完整 dsh 运行时依赖'),
+}, async () => {
+  const makeRuntime = (mcpToken) => {
+    const ctx = new cordis.Context()
+    ctx.systemPrompt = { tools() {}, section() {} }
+    const runtime = new sdk.ToolRuntime(ctx, {})
+    plugin.apply({ tools: runtime, logger: { info() {} } }, { mcpToken })
+    return runtime
+  }
+  const signal = new AbortController().signal
+  const savedEnv = process.env.HHXG_MCP_TOKEN
+  delete process.env.HHXG_MCP_TOKEN
+  const origFetch = globalThis.fetch
+
+  try {
+    // 1. 缺 token：返回开通指引文本且 meta: null，不再被 presentationMeta 覆盖成 INVALID_TOOL_OUTPUT
+    let calls = 0
+    globalThis.fetch = async () => { calls++; throw new Error('must not fetch') }
+    const noTokRt = makeRuntime('')
+    const rNoTok = await noTokRt.execute({ name: 'hhxg_realtime', arguments: { view: 'screen' }, id: 'c0', signal })
+    assert.equal(rNoTok.isError, false)
+    assert.equal(rNoTok.meta, null)
+    assert.equal(calls, 0)
+    assert.match(rNoTok.content[0].text, /需要 Max 会员的 AI 接入 Token/)
+
+    const rt = makeRuntime('eyJ.contract.token')
+
+    // 2. 本地预检拒绝（如 9 条 filters 或 auction 显式空 codes）：isError=false、meta=null、保留可读参数错误
+    const rPrecheck = await rt.execute({
+      name: 'hhxg_realtime',
+      arguments: { view: 'screen', filters: Array.from({ length: 9 }, () => ({ field: '涨跌幅', op: 'gt', value: 1 })) },
+      id: 'c1',
+      signal,
+    })
+    assert.equal(rPrecheck.isError, false)
+    assert.equal(rPrecheck.meta, null)
+    assert.match(rPrecheck.content[0].text, /^参数有误：filters 最多 8 条/)
+
+    const rEmptyAuction = await rt.execute({ name: 'hhxg_realtime', arguments: { view: 'auction', codes: [] }, id: 'c2', signal })
+    assert.equal(rEmptyAuction.isError, false)
+    assert.equal(rEmptyAuction.meta, null)
+    assert.match(rEmptyAuction.content[0].text, /^参数有误：view=auction 显式传了 codes 时不能为空数组/)
+
+    // 3. MCP 业务错误（RT_SYNCING）：转成可读文本、isError=false、meta=null，保留重试秒数
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error: '指标帧正在同步', errorCode: 'RT_SYNCING', meta: { retry_after_seconds: 10 } }) }],
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const rSync = await rt.execute({ name: 'hhxg_realtime', arguments: { view: 'screen', filters: [{ field: 'MA5', op: 'gt', value: 10 }] }, id: 'c3', signal })
+    assert.equal(rSync.isError, false)
+    assert.equal(rSync.meta, null)
+    assert.match(rSync.content[0].text, /暂未就绪：指标帧正在同步（RT_SYNCING）/)
+    assert.match(rSync.content[0].text, /约 10 秒后可重试/)
+
+    // 4. 成功 screen（含原始字面量 -0.0）：isError=false，meta 合法且单元格归为 +0
+    const rawNegZeroText =
+      '{"data":{"frame":{"status":"live","trade_date":"20261208","updated_at":"2026-12-08 10:00:00","is_live":true},' +
+      '"total":1,"fields":["涨跌幅"],"rows":[{"股票代码":"000001.SZ","股票名称":"平安银行","涨跌幅":-0.0}]},"meta":{"source":"query_service"}}'
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      result: { content: [{ type: 'text', text: rawNegZeroText }] },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const rScreen = await rt.execute({ name: 'hhxg_realtime', arguments: { view: 'screen' }, id: 'c4', signal })
+    assert.equal(rScreen.isError, false)
+    assert.equal(rScreen.meta?.kind, 'hhxg.realtime')
+    assert.equal(rScreen.meta?.rows[0][2], 0)
+    assert.equal(Object.is(rScreen.meta?.rows[0][2], -0), false)
+
+    // 5. view=auction 与 view=market include=['ladder']：过真实 schema 校验，正常执行且 meta=null
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 3,
+      result: {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            data: { auction: { trade_date: '20261208', match_time: '09:25:00', status: 'today', verified: true }, total: 1, rows: [{ 股票代码: '000001.SZ' }] },
+            meta: { source: 'query_service', view: 'auction' },
+          }),
+        }],
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const rAuction = await rt.execute({ name: 'hhxg_realtime', arguments: { view: 'auction', sort: '-竞价额(千元)', limit: 10 }, id: 'c5', signal })
+    assert.equal(rAuction.isError, false)
+    assert.equal(rAuction.meta, null)
+    assert.match(rAuction.content[0].text, /^【开盘竞价·今日已核对｜交易日 2026-12-08｜撮合 09:25】/)
+
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 4,
+      result: {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({ data: { frame: { status: 'live', trade_date: '20261208', updated_at: '2026-12-08 10:00:00' }, breadth: { 上涨家数: 3000 }, ladder: {} }, meta: {} }),
+        }],
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const rMarket = await rt.execute({ name: 'hhxg_realtime', arguments: { view: 'market', include: ['ladder'] }, id: 'c6', signal })
+    assert.equal(rMarket.isError, false)
+    assert.equal(rMarket.meta, null)
+
+    // 6. 真实故障（非业务 JSON-RPC error）：仍为 isError=true
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 5,
+      error: { code: -32603, message: 'internal boom' },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const rFail = await rt.execute({ name: 'hhxg_realtime', arguments: { view: 'screen' }, id: 'c7', signal })
+    assert.equal(rFail.isError, true)
+    assert.match(rFail.content[0].text, /internal boom/)
+
+    // 7. Session 持久化 + 恢复验证：meta: null 经真实 Session.append 与 fromRestore 无损往返
+    const session = sessionPkg.Session.create('rt-meta-null-test')
+    const msg = llmPkg.createToolResultMessage({ callId: 'c3', content: rSync.content, isError: false })
+    session.append(
+      'tool/result',
+      { turn: 1, step: 1, message: msg, meta: rSync.meta },
+      { surfaceOp: 'append' },
+    )
+    const restored = sessionPkg.Session.fromRestore(
+      'rt-meta-null-test',
+      JSON.parse(JSON.stringify(session.events)),
+      JSON.parse(JSON.stringify(session.header)),
+    )
+    const restoredResult = restored.events.find((e) => e.type === 'tool/result')
+    assert.equal(restoredResult?.data?.meta, null)
+  } finally {
+    globalThis.fetch = origFetch
+    if (savedEnv !== undefined) process.env.HHXG_MCP_TOKEN = savedEnv
+  }
 })
 
 test('apply()：14 个工具统一注册；没 token 时每个工具的 execute 返回开通指引且不发请求；Config 只剩 mcpToken', { skip: SKIP_PLUGIN }, async () => {

@@ -1,11 +1,37 @@
 /**
  * presentationMeta 投影（lib/present.js）：从 execute 返回的同一份文本解析出桌面卡片结构；
- * 解析不出 / 非成功信封一律 undefined（走默认文本卡），且永不抛错。
+ * 解析不出 / 非成功信封一律返回 null（DSH snapshotProjection 拒收 undefined），且永不抛错。
  */
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { PRESENTATION_SCHEMA, REALTIME_KIND, realtimePresentation, renderRealtimeText } from '../lib/present.js'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import os from 'node:os'
+import path from 'node:path'
+import { PRESENTATION_SCHEMA, REALTIME_KIND, realtimePresentation } from '../lib/present.js'
+
+async function loadSnapshotJsonValue() {
+  for (const base of [undefined, [path.join(os.homedir(), '.dsh/profiles/node_modules')]]) {
+    try {
+      const req = createRequire(import.meta.url)
+      const resolved = base ? req.resolve('@deepseek-ai/dsh-session', { paths: base }) : req.resolve('@deepseek-ai/dsh-session')
+      const mod = await import(pathToFileURL(resolved).href)
+      if (typeof mod?.snapshotJsonValue === 'function') return mod.snapshotJsonValue
+    } catch {
+      // ignore and fall back
+    }
+  }
+  return null
+}
+
+const snapshotJsonValue = await loadSnapshotJsonValue()
+const assertLossless = (meta, label = '') => {
+  assert.notEqual(meta, undefined, `${label} 不得返回 undefined（DSH snapshotProjection 会抛 ToolOutputError）`)
+  if (snapshotJsonValue) {
+    assert.notEqual(snapshotJsonValue(meta), undefined, `${label} 必须通过真实 dsh-session snapshotJsonValue`)
+  }
+}
 
 const FRAME = { status: 'live', status_text: '盘中实时（约 1 分钟一帧）', trade_date: '20261027', updated_at: '2026-10-27 10:10:01', frame_id: 'x' }
 const envelope = (data) => JSON.stringify({ data, meta: { source: 'query_service' } })
@@ -52,8 +78,19 @@ test('screen：按返回的 fields 列出；market：宽度键值 + 各池只数
   assert.deepEqual(market.columns, ['指标', '值'])
   assert.deepEqual(market.rows, [['上涨家数', 3000], ['炸板率', 50.5], ['涨停池（只）', 61], ['跌停池（只）', 2]])
 
-  const fields = realtimePresentation({ view: 'fields' }, envelope({ frame: FRAME, groups: { quote: ['最新价', '涨跌幅'], daily: ['MA5'] } }))
-  assert.deepEqual(fields.rows, [['quote', 2, '最新价、涨跌幅'], ['daily', 1, 'MA5']])
+  const fields = realtimePresentation({ view: 'fields' }, envelope({
+    frame: FRAME,
+    groups: { quote: ['最新价', '涨跌幅'], daily: ['MA5'] },
+    auction: { fields: ['竞价价', '竞价涨幅(%)', '竞价额(千元)'] },
+  }))
+  assert.deepEqual(fields.rows, [
+    ['quote', 2, '最新价、涨跌幅'],
+    ['daily', 1, 'MA5'],
+    ['auction（集合竞价）', 3, '竞价价、竞价涨幅(%)、竞价额(千元)'],
+  ])
+  assertLossless(screen, 'screen')
+  assertLossless(market, 'market')
+  assertLossless(fields, 'fields')
 })
 
 test('kline：只放第一只的尾部 + 今日未收盘行；多只与更长序列标 truncated', () => {
@@ -76,17 +113,51 @@ test('kline：只放第一只的尾部 + 今日未收盘行；多只与更长序
   assert.equal(meta.truncated, true)
 })
 
-test('非成功信封 / 业务性答复 / 未知 view / 坏 JSON → undefined，且不抛', () => {
-  assert.equal(realtimePresentation({ view: 'quotes' }, '需要 Max：说明（REALTIME_MAX_REQUIRED）'), undefined)
-  assert.equal(realtimePresentation({ view: 'quotes' }, '{"error":"x"}'), undefined, '没有 data')
-  assert.equal(realtimePresentation({ view: 'ticks' }, envelope({ frame: FRAME })), undefined)
-  assert.equal(realtimePresentation({ view: 'quotes' }, '{not json'), undefined)
-  assert.equal(realtimePresentation(undefined, envelope({})), undefined)
-  assert.equal(realtimePresentation({ view: 'quotes' }, 42), undefined)
+test('非成功信封 / 业务性答复 / 未知 view / 竞价 / 坏 JSON → null（非 undefined），且过 snapshotJsonValue 不抛', () => {
+  for (const [args, text, why] of [
+    [{ view: 'quotes' }, '需要 Max：说明（REALTIME_MAX_REQUIRED）', '业务答复'],
+    [{ view: 'screen' }, '参数有误：filters 最多 8 条（INVALID_ARG）', '预检拒绝'],
+    [{ view: 'quotes' }, '{"error":"x"}', '没有 data'],
+    [{ view: 'ticks' }, envelope({ frame: FRAME }), '未知 view'],
+    [{ view: 'auction' }, envelope({ auction: { status: 'today', trade_date: '20261208' }, rows: [] }), '竞价首版走文本'],
+    [{ view: 'quotes' }, '{not json', '坏 JSON'],
+    [undefined, envelope({}), '缺 args'],
+    [{ view: 'quotes' }, 42, '非字符串'],
+  ]) {
+    const meta = realtimePresentation(args, text)
+    assert.equal(meta, null, why)
+    assertLossless(meta, why)
+  }
+  // market 显式点名扩展块（ladder / trend / sectors_all）时回退 null，展示完整原文；常规 / 默认仍出卡
+  const mkt = envelope({ frame: FRAME, breadth: { 上涨家数: 3000 } })
+  for (const blk of ['ladder', 'trend', 'sectors_all']) {
+    assert.equal(realtimePresentation({ view: 'market', include: [blk] }, mkt), null, `market include=${blk}`)
+  }
+  assert.ok(realtimePresentation({ view: 'market', include: ['pools', 'indices'] }, mkt)?.schema === PRESENTATION_SCHEMA)
   // 字段形态异常也不抛：items 不是数组、quote 不是对象
   const weird = realtimePresentation({ view: 'quotes' }, envelope({ frame: 'nope', items: { a: 1 } }))
   assert.deepEqual(weird.rows, [])
   assert.equal(weird.frame, null)
+  assertLossless(weird, 'weird')
+})
+
+test('原始 JSON 文本含 -0 / -0.0 时单元格归一化为 +0，保留普通负数与 null，整份 meta 通过真实 snapshotJsonValue', () => {
+  // 手写原始 JSON 文本（不能经 JSON.stringify，否则 stringify 会先把 -0 洗成 0）
+  const rawScreen =
+    '{"data":{"frame":{"status":"live","trade_date":"20261208","updated_at":"2026-12-08 10:00:00"},' +
+    '"total":2,"fields":["涨跌幅","MACD_HIST","普通负","缺列"],' +
+    '"rows":[{"股票代码":"000001.SZ","股票名称":"平安银行","涨跌幅":-0.0,"MACD_HIST":-0,"普通负":-1.25,"缺列":null},' +
+    '{"股票代码":"600519.SH","股票名称":"贵州茅台","涨跌幅":0,"MACD_HIST":0.12,"普通负":-0.01}]}}'
+  const meta = realtimePresentation({ view: 'screen' }, rawScreen)
+  assert.ok(meta && typeof meta === 'object')
+  assert.equal(meta.rows[0][2], 0)
+  assert.equal(Object.is(meta.rows[0][2], -0), false, '涨跌幅 -0.0 必须归一为 +0')
+  assert.equal(meta.rows[0][3], 0)
+  assert.equal(Object.is(meta.rows[0][3], -0), false, 'MACD_HIST -0 必须归一为 +0')
+  assert.equal(meta.rows[0][4], -1.25, '普通负数保留')
+  assert.equal(meta.rows[0][5], null, 'null 保留')
+  assert.equal(meta.rows[1][5], null, '缺列归 null')
+  assertLossless(meta, 'screen with -0.0')
 })
 
 test('体积上限：screen 行 ≤100（随服务端 limit 上限）、其余视图行 ≤50、列 ≤12、单元格截断，布尔 / 非有限数归一', () => {
@@ -109,4 +180,6 @@ test('体积上限：screen 行 ≤100（随服务端 limit 上限）、其余�
   assert.equal(meta.rows[0][4], null)
   // meta 必须是无损 JSON（宿主 snapshotProjection 要求）
   assert.deepEqual(JSON.parse(JSON.stringify(meta)), meta)
+  assertLossless(meta, 'screen cap')
+  assertLossless(quotes, 'quotes cap')
 })

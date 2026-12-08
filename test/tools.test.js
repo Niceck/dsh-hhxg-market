@@ -735,7 +735,10 @@ test('业务性答复带上服务端给的站内下载地址；站外或畸形�
 test('hhxg_realtime：按 view 只转发该 view 的参数，值不改写；codes 字符串拆成数组', async () => {
   const rt = byName('hhxg_realtime')
   assert.equal(rt.mcpName, 'get_realtime')
-  assert.deepEqual(rt.buildArgs({ view: 'market', pool_limit: 5, codes: ['x'] }), { view: 'market', pool_limit: 5 })
+  assert.deepEqual(rt.buildArgs({ view: 'market', pool_limit: 5, include: ['pools', 'ladder'], codes: ['x'] }), {
+    view: 'market', pool_limit: 5, include: ['pools', 'ladder'],
+  })
+  assert.deepEqual(rt.buildArgs({ view: 'market', include: [] }), { view: 'market', include: [] }, 'market include=[] 须透传')
   assert.deepEqual(rt.buildArgs({ view: 'quotes', codes: '600519, 000001', include: ['daily'], limit: 9 }), {
     view: 'quotes', codes: ['600519', '000001'], include: ['daily'],
   })
@@ -751,6 +754,15 @@ test('hhxg_realtime：按 view 只转发该 view 的参数，值不改写；code
     rt.buildArgs({ view: 'kline', codes: '600519,000001', period: 'day', bars: 60, adj: 'none', include_live: false, include: ['daily'], limit: 5 }),
     { view: 'kline', codes: ['600519', '000001'], period: 'day', bars: 60, adj: 'none', include_live: false },
   )
+  // 开盘集合竞价：只转发 auction 参数；省略 codes / 传 codes + filters / exclude_st=false 均原样透传
+  const aFilters = [{ field: '竞价量比', op: 'gte', value: 5 }, { field: '竞价形态', op: 'eq', value: '竞价涨停' }]
+  assert.deepEqual(
+    rt.buildArgs({ view: 'auction', codes: '600519, 000001', filters: aFilters, sort: '-竞价额(千元)', limit: 10, exclude_st: false, fields: ['竞价价'], pool_limit: 3 }),
+    { view: 'auction', codes: ['600519', '000001'], filters: aFilters, sort: '-竞价额(千元)', limit: 10, exclude_st: false },
+  )
+  assert.deepEqual(rt.buildArgs({ view: 'auction', sort: '-竞价涨幅(%)' }), { view: 'auction', sort: '-竞价涨幅(%)' })
+  assert.deepEqual(rt.parameters.view.enum, ['market', 'quotes', 'screen', 'fields', 'kline', 'auction'])
+  assert.deepEqual(rt.parameters.include.items.enum, ['daily', 'weekly', 'monthly', 'pools', 'emotion', 'themes', 'sectors', 'ladder', 'indices', 'trend', 'sectors_all'])
   assert.deepEqual(rt.parameters.period.enum, ['day'])
   assert.deepEqual(rt.parameters.adj.enum, ['none', 'qfq'])
   await withMcpStub(textResult({ data: { frame: { status: 'live' } }, meta: {} }), async (sent) => {
@@ -923,6 +935,29 @@ test('工具说明分流盘中 / 盘后：hhxg_strategy_signals 写明不含今�
   assert.match(rt.description, /base_date/)
   assert.match(rt.description, /没有翻页/)
   assert.match(rt.parameters.limit.description, /无翻页|没有翻页/)
+})
+
+test('hhxg_realtime：view=auction 转发与本地预检（不支持 contains / ref / scale、空 codes 拒绝、省略 codes 放行）', async () => {
+  const rt = byName('hhxg_realtime')
+  assert.match(rt.description, /view=auction/)
+  await withMcpStub(textResult({ data: { auction: { status: 'today', verified: true }, rows: [] }, meta: {} }), async (sent) => {
+    const okArgs = { view: 'auction', filters: [{ field: '竞价涨幅(%)', op: 'gte', value: 3 }], sort: '-竞价额(千元)', limit: 15, exclude_st: false }
+    await runTool(rt, TOKEN, okArgs)
+    assert.deepEqual(sent[0].body.params, { name: 'get_realtime', arguments: okArgs })
+
+    for (const [bad, re] of [
+      [{ view: 'auction', codes: [] }, /不能为空数组/],
+      [{ view: 'auction', filters: [{ field: '竞价形态', op: 'contains', value: '涨停' }] }, /不支持 contains/],
+      [{ view: 'auction', filters: [{ field: '竞价价', op: 'gt', ref: '竞价涨幅(%)' }] }, /不支持列间比较/],
+      [{ view: 'auction', filters: [{ field: '竞价价', op: 'gt', value: 10, scale: 1.05 }] }, /不支持列间比较/],
+      [{ view: 'auction', filters: Array.from({ length: 9 }, () => ({ field: '竞价价', op: 'gt', value: 1 })) }, /最多 8 条/],
+    ]) {
+      const out = await runTool(rt, TOKEN, bad)
+      assert.match(out, /^参数有误：/, JSON.stringify(bad))
+      assert.match(out, re, JSON.stringify(bad))
+    }
+    assert.equal(sent.length, 1, '本地拒绝的竞价参数不得发请求')
+  })
 })
 
 test('hhxg_realtime：view=screen 的 limit 说明为 1-100 且无翻页（服务端 2026-11-04 起上限 100）', () => {

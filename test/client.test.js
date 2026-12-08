@@ -136,6 +136,7 @@ test('回退：无 meta / 版本不认 / isError / 空表 → 原文 pre；渲�
     return pres.length ? pres[0].children : null
   }
   assert.equal(asText(block(undefined)), text)
+  assert.equal(asText(block(null)), text, 'host 无卡片投影返回 meta: null 时回退原文')
   assert.equal(asText(block({ schema: 2, kind: 'hhxg.realtime', columns: [], rows: [] })), text)
   assert.equal(asText(block({ schema: 1, kind: 'other', columns: [], rows: [] })), text)
   assert.equal(asText(block(realtimePresentation({ view: 'quotes' }, text), { isError: true })), text)

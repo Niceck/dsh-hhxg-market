@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0 (2026-12-08)
+
+修复 `hhxg_realtime` 投影非无损 JSON 报错，并同步后端 `get_realtime`（1.8.0）的开盘集合竞价（`view=auction`）与市场分块（`view=market` `include`）。工具数量（14 个）与工具名不变。
+
+- **修复 `output.presentationMeta returned non-lossless JSON`**
+  - `lib/present.js` 的 `realtimePresentation` 在无卡片 / 非成功信封 / 业务说明文本 / 解析异常分支统一返回 `null`（此前返回 `undefined`，被 DSH 运行时 `snapshotProjection` 拒收为非无损 JSON，导致 `RT_SYNCING` / `UNKNOWN_FIELD` / 预检拒绝 / 未配置 Token 等正常提示被覆盖为 `ToolOutputError`）；浏览器半 `usableMeta(null)` 自然回退原文视图，无需改动卡片协议。
+  - `lib/present.js` 的 `cell()` 显式将 `-0` 归一化为 `0`（DSH `snapshotJsonValue` 拒绝 `-0`），防止原始 JSON 文本中含 `-0` / `-0.0` 时整次调用失败。
+- **同步 `hhxg_realtime` 参数契约**
+  - 新增 `view=auction`（开盘集合竞价逐股，交易日约 09:25:45 发布、09:30 前可取）：转发 `codes`（可选，最多 30 只，显式传空数组本地拒绝）/ `filters`（最多 8 条，不支持 `contains` 与 `ref / scale`）/ `sort` / `limit`（1-100，无翻页）/ `exclude_st`；`renderRealtimeText` 识别 `data.auction`（`trade_date` / `match_time` / `status` / `verified`）输出竞价时效首行与计数行，`realtimePresentation` 首版返回 `null` 走完整文本展示；`view=fields` 卡片补 `auction（集合竞价）` 分组行。
+  - `view=market` 补齐 `include` 参数转发与按 view 预检（`pools / emotion / themes / sectors / ladder / indices / trend / sectors_all`，保留 `include: []` 语义，拦截与 `quotes` 串用及超长重复数组）；显式点名 `ladder / trend / sectors_all` 时卡片投影返回 `null` 回退完整文本，避免桌面只显示基础宽度。
+- **测试防线升级**
+  - `test/contract.test.js` 补真实顶层 `ToolRuntime.execute` 与 `Session` 持久化 / 恢复契约测试，覆盖成功 `screen`（含 `-0.0`）、无 Token、预检拒绝、`RT_SYNCING` 业务答复与真实故障；`test/present.test.js` 用真实 `snapshotJsonValue` 校验全部投影输出并补 `-0` / `auction` / `market.include` 用例；`test/client.test.js` 显式覆盖 `block.meta === null` 原文回退；`test/tools.test.js` 与 `test/freshness.test.js` 补齐 `view=auction` 与 `view=market` `include` 参数及预检矩阵。
+
 ## 0.8.0 (2026-11-17)
 
 历史库版：`hhxg_query_dataset` 能完整查服务端的多年「历史库」（财务三表与指标、业绩预告 / 快报、每日估值、日 / 周 / 月 K、板块日线、资金流、龙虎榜、涨跌停、游资、两融、大宗、沪深港通、股东户数与十大股东等），新增 `hhxg_history_download` 取历史库文件的限时下载链接。工具从 13 个增至 14 个，原有 13 个工具名不变，旧调用照常可用。服务端随 STOCK-REPORT 2026-11-16（server 0.7.0）的历史库桥上线：数据集清单里 `format=hist` 的条目由 `query_dataset` 转发查询服务 `hist.query`；清单只列服务器上已发布的表，没开放的表查不到（`NOT_FOUND`）。下载入口 `GET /api/data/hist`（STOCK-REPORT 2026-11-18，`_lib/hist_download.js`）上线前，新工具返回「暂不支持」（服务端回 `SCOPE_NOT_FOUND`）。
